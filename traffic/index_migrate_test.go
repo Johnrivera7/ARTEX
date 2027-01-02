@@ -445,10 +445,12 @@ func TestReindexBodyTextKeepsUnframedBodiesWithChunkedHeader(t *testing.T) {
 }
 
 func TestHasChunkFraming(t *testing.T) {
+	// Each size line has to match the bytes that follow it: 9 is "contenido",
+	// 1 is "x", and the chunk must close with CRLF (or LF).
 	framed := []string{
-		"32\r\ncontenido\r\n0\r\n\r\n",
-		"a\ncontenido\n0\n\n",
-		"1f;ext=1\r\nx\r\n0\r\n\r\n",
+		"9\r\ncontenido\r\n0\r\n\r\n",
+		"9\ncontenido\n0\n\n",
+		"1;ext=1\r\nx\r\n0\r\n\r\n",
 	}
 	for _, s := range framed {
 		if !hasChunkFraming([]byte(s)) {
@@ -466,5 +468,93 @@ func TestHasChunkFraming(t *testing.T) {
 		if hasChunkFraming([]byte(s)) {
 			t.Errorf("hasChunkFraming(%q) = true, want false", s)
 		}
+	}
+}
+
+// An exchange whose body is gone but which already has an index entry must keep
+// that entry. The guard used to test idx, which always holds the URL and the
+// headers, so it never fired and the row was rewritten with headers only.
+func TestVisibleTextMigrationPreservesAnEntryWhenTheBodyIsGone(t *testing.T) {
+	tr, dir := openTraffic(t)
+	if tr.ftsq == nil {
+		t.Skip("no full-text index in this build")
+	}
+	ctx := context.Background()
+	conn, err := tr.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A row with headers and an index entry, but no body at all.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES('gone-1',1700000000,'gone.example','GET','/x','http://gone.example/x',200,'text/html',0,0,'')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
+VALUES('gone-1','GET /x HTTP/1.1','','HTTP/1.1 200 OK','')`); err != nil {
+		t.Fatal(err)
+	}
+	var rowid int64
+	if err := conn.QueryRowContext(ctx, `SELECT rowid FROM exchanges WHERE id='gone-1'`).Scan(&rowid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(rowid,content) VALUES(?,'aguja-cuerpo-perdido-zzz')`, rowid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM index_meta`); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	tr.Close()
+
+	reopened, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reopened.Close() })
+	if got := secFTSRowsMatching(t, reopened, "aguja-cuerpo-perdido-zzz"); got != 1 {
+		t.Errorf("the entry was overwritten with headers-only text: %d rows still match the body term", got)
+	}
+}
+
+// A plain body whose first line happens to be hex digits is not chunk framing:
+// dechunking it would erase its text.
+func TestHasChunkFramingRejectsHexLookingPlainText(t *testing.T) {
+	cases := []string{
+		"1234\nesto es texto plano, no framing",
+		"abc\nmas texto",
+		"deadbeef\nsin tamano real",
+	}
+	for _, body := range cases {
+		if hasChunkFraming([]byte(body)) {
+			t.Errorf("hasChunkFraming(%q) = true, want false: the size line does not match the bytes that follow", body)
+		}
+	}
+	// Real framing still passes.
+	if !hasChunkFraming([]byte("5\r\nhello\r\n0\r\n\r\n")) {
+		t.Error("hasChunkFraming rejected real framing")
+	}
+}
+
+// A spilled body is read up to the compressed-input allowance, so a gzip body
+// larger than the index cap still decodes into indexable text.
+func TestBodyForReindexReadsUpToTheCompressedAllowance(t *testing.T) {
+	tr, _ := openTraffic(t)
+	ctx := context.Background()
+	conn, err := tr.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// Store a blob just over maxIndexBody but under maxIndexCompressedInput.
+	body := bytes.Repeat([]byte("a"), maxIndexBody+1024)
+	sb := tr.spill(body, "text/plain")
+	if sb.hash == "" {
+		t.Fatal("the fixture did not spill to a blob")
+	}
+	got := tr.bodyForReindex(nil, sql.NullString{String: sb.hash, Valid: true})
+	if int64(len(got)) <= int64(maxIndexBody) {
+		t.Errorf("read %d bytes, want more than maxIndexBody (%d): the compressed allowance is not used", len(got), maxIndexBody)
 	}
 }

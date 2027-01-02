@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -151,10 +152,13 @@ LIMIT ?`, lastRowID, pageSize)
 			idx := strings.Join([]string{r.url, r.reqHead, reqIndex, r.respHead, respIndex}, "\n")
 			// Only replace a row when the rebuilt text still carries something the
 			// old index matched. A database can hold index rows whose bodies are
-			// gone (pruned archives, hand-built fixtures); rewriting those with an
-			// empty string would make a working search stop finding them, which is
-			// worse than leaving them as they are.
-			if !hasSearchableText(idx) {
+			// gone (pruned archives, a blob lost on disk, hand-built fixtures);
+			// rewriting those with headers alone would make a working search stop
+			// finding them, which is worse than leaving them as they are.
+			//
+			// The check has to look at the body text, not at idx: idx always holds
+			// the URL and the headers, so testing it would never fire.
+			if !hasSearchableText(reqIndex) && !hasSearchableText(respIndex) {
 				indexed, err := rowHasIndexText(ctx, tx, r.rowid)
 				if err != nil {
 					tx.Rollback() //nolint:errcheck // the caller reports the real error
@@ -219,7 +223,10 @@ func (t *Traffic) bodyForReindex(inline []byte, blob sql.NullString) []byte {
 		return inline
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, maxIndexBody))
+	// Read up to the compressed-input allowance, not the index cap: the bytes
+	// here are still encoded (gzip, br) or still carry chunk framing, so capping
+	// them at maxIndexBody would drop text that decodes well under the limit.
+	data, err := io.ReadAll(io.LimitReader(f, maxIndexCompressedInput))
 	if err != nil {
 		slog.Warn("[traffic] could not read a spilled body while reindexing", "err", err)
 		return inline
@@ -282,7 +289,8 @@ func hasChunkFraming(body []byte) bool {
 		return false
 	}
 	line := body[:nl]
-	if len(line) > 0 && line[len(line)-1] == '\r' {
+	crlf := len(line) > 0 && line[len(line)-1] == '\r'
+	if crlf {
 		line = line[:len(line)-1]
 	}
 	if semi := bytes.IndexByte(line, ';'); semi >= 0 {
@@ -299,8 +307,20 @@ func hasChunkFraming(body []byte) bool {
 			return false
 		}
 	}
-	// "0" is the terminating chunk: a body that starts with it has no content.
-	return string(line) != "0"
+	size, err := strconv.ParseUint(string(line), 16, 63)
+	if err != nil || size == 0 {
+		// "0" is the terminating chunk: a body that starts with it has no content.
+		return false
+	}
+	// The size line must be followed by exactly that many bytes and then the CRLF
+	// (or LF) that closes the chunk. Without this check a plain body whose first
+	// line happens to be hex digits, such as "1234\n...", would be mistaken for
+	// framing and dechunked into nothing.
+	if int64(len(body)-nl-1) < int64(size) {
+		return false
+	}
+	after := body[nl+1+int(size):]
+	return bytes.HasPrefix(after, []byte("\r\n")) || bytes.HasPrefix(after, []byte("\n"))
 }
 
 // headerFromBlock rebuilds an http.Header from a stored header block. Only the
